@@ -6,11 +6,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional, List
 
+
 import asyncpg
 import httpx
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.types import Message
 from dotenv import load_dotenv
+from datetime import date
 
 load_dotenv()
 
@@ -111,6 +113,11 @@ ALLOWED_COLUMNS = {
     },
 }
 
+TEXT_COLUMNS = {
+    "videos": {"id", "creator_id"},
+    "video_snapshots": {"id", "video_id"},
+}
+
 def _validate_column(table: str, column: str) -> str:
     if column != "*" and column not in ALLOWED_COLUMNS[table]:
         raise ValueError(f"Column {column} is not allowed for table {table}")
@@ -125,47 +132,82 @@ def _is_date_string(value: Any) -> bool:
     return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value))
 
 
-def _build_filter_sql(table: str, f: Filter, idx_start: int) -> (str, list[Any]):
+def _build_filter_sql(table: str, f: Filter, idx_start: int) -> tuple[str, List[Any]]:
+    """
+    Собирает один фильтр в SQL и список параметров.
+    - Для date_equals и between по датам: преобразует 'YYYY-MM-DD' в datetime.date.
+    - Для текстовых полей (id, creator_id, video_id): приводит значение к str.
+    """
     column = _validate_column(table, f.column)
-    params : list[Any] = None
+    params: List[Any] = []
 
-    if f.operator == 'data_equals':
-        clause = f"DATE({column} = ${idx_start})"
-        params.append(f.value)
+    is_text_col = column in TEXT_COLUMNS.get(table, set())
+
+    def _to_date(v: Any) -> date:
+        if isinstance(v, date):
+            return v
+        if isinstance(v, str):
+            # ожидаем формат 'YYYY-MM-DD'
+            return date.fromisoformat(v)
+        raise ValueError(f"Expected date string 'YYYY-MM-DD' or date, got {v!r}")
+
+    # date_equals -> DATE(column) = $i
+    if f.operator == "date_equals":
+        # здесь value должен быть датой в формате 'YYYY-MM-DD'
+        d = _to_date(f.value)
+        clause = f"DATE({column}) = ${idx_start}"
+        params.append(d)
         return clause, params
 
-
+    # between -> либо по дате (DATE(column)), либо обычный between
     if f.operator == "between":
         if f.from_value is None or f.to_value is None:
             raise ValueError("between requires from and to")
-        
+
         use_date_wrapper = (
             column in _date_like_columns
             and _is_date_string(f.from_value)
             and _is_date_string(f.to_value)
         )
-
         col_expr = f"DATE({column})" if use_date_wrapper else column
 
-        clause = f"{col_expr} BETWEEN ${idx_start} AND ${idx_start + 1}"
-        params.extend([f.from_value, f.to_value])
-        return clause, params
-    
-    clause = f"{column} {f.operator} ${idx_start}"
-    params.append(f.value)
+        from_val = f.from_value
+        to_val = f.to_value
 
+        if use_date_wrapper:
+            # для DATE(column) параметры должны быть date
+            from_val = _to_date(from_val)
+            to_val = _to_date(to_val)
+        else:
+            # не даты, но если колонка текстовая — приводим к строке
+            if is_text_col:
+                from_val = str(from_val)
+                to_val = str(to_val)
+
+        clause = f"{col_expr} BETWEEN ${idx_start} AND ${idx_start + 1}"
+        params.extend([from_val, to_val])
+        return clause, params
+
+    # прочие операторы сравнения (=, >, <, >=, <=, !=)
+    value = f.value
+    if is_text_col and value is not None:
+        # creator_id, id, video_id — всегда строка
+        value = str(value)
+
+    clause = f"{column} {f.operator} ${idx_start}"
+    params.append(value)
     return clause, params
 
-def build_sql(q: ParsedQuery) -> (str, list[Any]):
+def build_sql(q: ParsedQuery) -> tuple[str, List[Any]]:
     if q.table not in ALLOWED_TABLES:
-        raise ValueError("Unknown table")
+        raise ValueError(f"Unknown table: {q.table!r}")
 
     table = q.table
     col = q.column
-
     if col != "*":
         col = _validate_column(table, col)
 
+    # SELECT
     if q.aggregation == "COUNT":
         if col == "*" or (col == "id" and not q.distinct):
             select_expr = "COUNT(*)"
@@ -173,7 +215,6 @@ def build_sql(q: ParsedQuery) -> (str, list[Any]):
             select_expr = f"COUNT(DISTINCT {col})"
         else:
             select_expr = f"COUNT({col})"
-    
     elif q.aggregation == "SUM":
         if col == "*":
             raise ValueError("SUM(*) is not allowed")
@@ -181,23 +222,24 @@ def build_sql(q: ParsedQuery) -> (str, list[Any]):
             select_expr = f"SUM(DISTINCT {col})"
         else:
             select_expr = f"SUM({col})"
-
     else:
-        raise ValueError("Unsupported aggregation")
+        raise ValueError(f"Unsupported aggregation: {q.aggregation!r}")
 
     sql = f"SELECT {select_expr} FROM {table}"
     params: List[Any] = []
 
+    # WHERE
     if q.filters:
-        clauses: list[str] ={}
+        clauses: List[str] = []
         idx = 1
         for f in q.filters:
-            clause, p = _build_filter_sql(table, f, idx)
+            clause, pvals = _build_filter_sql(table, f, idx)
             clauses.append(clause)
-            idx+= len(p)
-            params.extend(p)
+            params.extend(pvals)
+            idx += len(pvals)
+
         sql += " WHERE " + " AND ".join(clauses)
-    
+
     return sql, params
         
 
@@ -208,8 +250,8 @@ SYSTEM_PROMPT = """
 Схема данных PostgreSQL:
 
 Таблица videos (итоговая статистика по каждому ролику):
-- id BIGINT — идентификатор видео
-- creator_id BIGINT — идентификатор креатора
+- id TEXT — идентификатор видео (строка, UUID-подобный идентификатор)
+- creator_id TEXT — идентификатор креатора (строка)
 - video_created_at TIMESTAMPTZ — время публикации видео
 - views_count BIGINT — итоговое количество просмотров за всё время
 - likes_count BIGINT — итоговое количество лайков за всё время
@@ -219,8 +261,8 @@ SYSTEM_PROMPT = """
 - updated_at TIMESTAMPTZ — служебное
 
 Таблица video_snapshots (почасовые замеры статистики по ролику):
-- id BIGINT — идентификатор снапшота
-- video_id BIGINT — ссылка на videos.id
+- id TEXT — идентификатор снапшота (строка, UUID-подобный идентификатор)
+- video_id TEXT — ссылка на videos.id (строка)
 - views_count BIGINT — количество просмотров на момент замера
 - likes_count BIGINT — количество лайков на момент замера
 - comments_count BIGINT — количество комментариев на момент замера
@@ -257,6 +299,7 @@ SYSTEM_PROMPT = """
   Значения тоже в формате 'YYYY-MM-DD'.
 
 Важно:
+- Поля id, creator_id и video_id имеют строковый тип (TEXT). Значение фильтра по этим полям можно задавать как число или строку — это не важно, интерпретируется как строка.
 - Результат должен быть ОДНОЙ агрегирующей метрикой (COUNT или SUM).
 - Возвращай строго ОДИН JSON‑объект без пояснений, комментариев и лишнего текста.
 
@@ -273,9 +316,9 @@ SYSTEM_PROMPT = """
     {
       "column": "<column_name>",
       "operator": "=" | "!=" | ">" | "<" | ">=" | "<=" | "between" | "date_equals",
-      "value": number | "YYYY-MM-DD" | null,
-      "from": number | "YYYY-MM-DD" | null,
-      "to": number | "YYYY-MM-DD" | null
+      "value": number | string | "YYYY-MM-DD" | null,
+      "from": number | string | "YYYY-MM-DD" | null,
+      "to": number | string | "YYYY-MM-DD" | null
     },
     ...
   ]
@@ -290,7 +333,7 @@ SYSTEM_PROMPT = """
    - table = "videos"
    - aggregation = "COUNT", column = "id", distinct = true
    - filters:
-       - creator_id = 123
+       - creator_id = 123  (тип значения не важен, будет интерпретирован как строка)
        - video_created_at between 2025-11-01 и 2025-11-05 (operator = "between")
 
 3) "Сколько видео набрало больше 100 000 просмотров за всё время?"
